@@ -61,6 +61,9 @@ lt::session_params app::make_session_params(const config &cfg)
 	// Small send chain: every send walks the whole chain (chained_buffer::build_vec).
 	p.set_int(lt::settings_pack::send_buffer_watermark, 2 * 1024 * 1024);
 	p.set_int(lt::settings_pack::send_buffer_low_watermark, 512 * 1024);
+	// Peers adopt this value (sent as reqq) as their limit of outstanding requests to us.
+	// The default 2000 makes both sides scan long request queues on the network thread.
+	p.set_int(lt::settings_pack::max_allowed_in_request_queue, 500);
 
 	// Keep the session-wide caps out of the way; the effective limits are enforced
 	// per-torrent (max_connections / max_uploads, set in add_torrent). Peers are
