@@ -208,9 +208,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # C++ daemon: needs a real compile, so CodeQL traces a manual build
+          # C++ daemon: no build, so pull requests get overlay (incremental)
+          # analysis, which needs build-mode none.
           - language: c-cpp
-            build-mode: manual
+            build-mode: none
           # utils/ gRPC client scripts
           - language: python
             build-mode: none
@@ -225,9 +226,21 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-extended
-      - name: Build EZIO
-        if: matrix.build-mode == 'manual'
+      # Without a build, CodeQL finds the headers in the system include
+      # directories and in the workspace.
+      - name: Install the build dependencies
+        if: matrix.language == 'c-cpp'
         uses: ./.github/actions/build
+        with:
+          build: 'false'
+      # service.hpp includes ezio.grpc.pb.h; generate it and its sources so
+      # that CodeQL extracts them and the code that uses them.
+      - name: Generate the protobuf and gRPC sources
+        if: matrix.language == 'c-cpp'
+        run: |
+          mkdir -p generated
+          protoc -I . --cpp_out=generated --grpc_out=generated \
+            --plugin=protoc-gen-grpc="$(command -v grpc_cpp_plugin)" ezio.proto
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
         with:

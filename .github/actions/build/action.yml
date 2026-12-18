@@ -14,6 +14,10 @@ inputs:
     description: Extra CMAKE_CXX_FLAGS, added to the flags of the build type
     required: false
     default: ''
+  build:
+    description: true to configure and build; false to install the dependencies only
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -42,6 +46,7 @@ runs:
           libspdlog-dev
 
     - name: Configure and build
+      if: inputs.build == 'true'
       shell: bash
       env:
         BUILD_TYPE: ${{ inputs.build-type }}
