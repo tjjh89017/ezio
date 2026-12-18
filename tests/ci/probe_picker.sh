@@ -21,12 +21,17 @@ TMPFS_MIB="${TMPFS_MIB:-9728}"
 ROUNDS="${ROUNDS:-4}"
 # name:piece size MiB:request queue depth:whole_pieces_threshold
 # (0 and "-": no override)
-VARIANTS=(E:16:0:- G:8:0:- F:4:0:- H:4:0:0 A:16:500:- J:8:500:-)
+VARIANTS=(c2000:16:0:- c1000:16:1000:- c500:16:500:- c250:16:250:- c125:16:125:-
+	c64:16:64:- c16:16:16:-)
+BASELINE=c500
 PROC_MARGIN_MIB=3072
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
 mkdir -p "$OUT_DIR" "$BASE_DIR" "$SCRATCH_DIR"
+lscpu | sed -n 's/^Model name:[[:space:]]*//p' > "$OUT_DIR/cpu.txt"
+echo "replica=${REPLICA:-0} cpu=$(tr ' ' '_' < "$OUT_DIR/cpu.txt")" > "$OUT_DIR/meta.txt"
+log "CPU: $(cat "$OUT_DIR/cpu.txt")"
 avail_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
 need_mib=$((3 * IMAGE_SIZE_MIB + PROC_MARGIN_MIB))
 log "MemAvailable $avail_mib MiB, need $need_mib MiB"
@@ -53,7 +58,7 @@ openssl enc -aes-256-ctr -nosalt -pass "pass:$(head -c 32 /dev/urandom | base64)
 	< /dev/zero 2> /dev/null | head -c "$((IMAGE_SIZE_MIB * 1024 * 1024))" > "$IMAGE"
 set -o pipefail
 SHA=$(sha256sum "$IMAGE" | awk '{print $1}')
-for mib in 16 8 4; do
+for mib in $(printf '%s\n' "${VARIANTS[@]}" | cut -d: -f2 | sort -un); do
 	ctl mktorrent "$IMAGE" "$BASE_DIR/image/p$mib.torrent" "$((mib * 1024 * 1024))" \
 		"http://127.0.0.1:6979/announce" | tee "$OUT_DIR/torrent_p$mib.txt"
 done
@@ -68,7 +73,7 @@ for round in $(seq "$ROUNDS"); do
 		((queue == 0)) || qenv+=("EZIO_PROBE_MAX_OUT_REQUEST_QUEUE=$queue")
 		[[ "$wpt" == - ]] || qenv+=("EZIO_PROBE_WHOLE_PIECES_THRESHOLD=$wpt")
 		annotate=0
-		[[ "$round$name" != 1E ]] || annotate=1
+		[[ "$round$name" != "1$BASELINE" ]] || annotate=1
 		rm -rf "$SCRATCH_DIR/perf"
 		if ! env "${qenv[@]}" IMAGE_FILE="$IMAGE" TORRENT_FILE="$BASE_DIR/image/p$piece.torrent" \
 			IMAGE_SHA256="$SHA" PIECE_SIZE_MIB="$piece" IMAGE_SIZE_MIB="$IMAGE_SIZE_MIB" \
@@ -86,5 +91,7 @@ for round in $(seq "$ROUNDS"); do
 	done
 done
 
-python3 "$REPO/tests/ci/probe_metrics.py" "$OUT_DIR" > "$OUT_DIR/results.md"
+order=$(printf '%s\n' "${VARIANTS[@]}" | cut -d: -f1 | paste -sd,)
+python3 "$REPO/tests/ci/probe_metrics.py" --baseline "$BASELINE" --order "$order" "$OUT_DIR" \
+	> "$OUT_DIR/results.md"
 exit "$failed"

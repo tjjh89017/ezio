@@ -17,7 +17,7 @@ import sys
 ROLES = ("seeder", "leecher0")
 GRPC_NAME = {"127.0.0.1:50062": "leecher0", "127.0.0.1:50063": "leecher1"}
 GIB = float(1 << 30)
-BASELINE = "E"
+BLOCK = 16384
 RE_NET = re.compile(r"network thread \(tid (\d+)")
 
 
@@ -51,14 +51,17 @@ def net_tids(path):
 
 
 def sched(path):
-    """{tid: (comm, on-CPU ns, run-queue wait ns)}."""
+    """{tid: (comm, on-CPU ns, run-queue wait ns, voluntary, nonvoluntary)};
+    the snapshot time is under the key "time"."""
     out = {}
     try:
         with open(path) as f:
             for line in f:
                 w = line.split()
                 if len(w) == 8 and w[0] == "thread":
-                    out[w[1]] = (w[2], int(w[3]), int(w[4]))
+                    out[w[1]] = (w[2], int(w[3]), int(w[4]), int(w[6]), int(w[7]))
+                elif len(w) == 2 and w[0] == "time":
+                    out["time"] = float(w[1])
     except OSError:
         return None
     return out
@@ -106,10 +109,12 @@ def perf_metrics(path, net):
                 m["memmove_fsb_direct"] += n
             if any("fill_send_buffer" in fr for fr in frames):
                 m["memmove_fsb_any"] += n
+            if len(frames) > 1 and "incoming_piece" in frames[-2]:
+                m["memmove_ip_direct"] += n
     return m
 
 
-def run_metrics(d, image_mib):
+def run_metrics(d, image_mib, freq):
     r = {"run": os.path.basename(d)}
     r.update(kv(os.path.join(d, "variant.txt")))
     meta = kv(os.path.join(d, "meta.txt"))
@@ -155,8 +160,14 @@ def run_metrics(d, image_mib):
         if a and b and net in a and net in b:
             r["%s_net_cpu_s" % role] = (b[net][1] - a[net][1]) / 1e9
             r["%s_net_rq_s" % role] = (b[net][2] - a[net][2]) / 1e9
+            if "time" in a and "time" in b and b["time"] > a["time"]:
+                wall = b["time"] - a["time"]
+                # Neither on a CPU nor waiting for one: asleep (blocked).
+                asleep = wall - r["%s_net_cpu_s" % role] - r["%s_net_rq_s" % role]
+                r["%s_net_asleep_pct" % role] = 100.0 * asleep / wall
+                r["%s_net_vcs_per_s" % role] = (b[net][3] - a[net][3]) / wall
         if a and b:
-            aio = [t for t in b if t in a and b[t][0].startswith("ezio-aio")]
+            aio = [t for t in b if t != "time" and t in a and b[t][0].startswith("ezio-aio")]
             r["%s_aio_threads" % role] = len(aio)
             r["%s_aio_cpu_s" % role] = sum(b[t][1] - a[t][1] for t in aio) / 1e9
         if down is not None:
@@ -171,10 +182,19 @@ def run_metrics(d, image_mib):
         keys = (("net_samples", "picker_incl", "add_blocks_self", "rab_self",
                  "expand_piece_incl", "pick_pieces_incl") if role == "leecher0"
                 else ("net_samples", "memmove_all", "memmove_fsb_direct", "memmove_fsb_any"))
+        keys += ("memmove_ip_direct",) if role == "leecher0" else ()
         for k in keys:
             r["%s_perf_%s" % (role, k)] = pm[k]
             if k != "net_samples" and pm["net_samples"]:
                 r["%s_perf_%s_pct" % (role, k)] = 100.0 * pm[k] / pm["net_samples"]
+        # memmove time per block: samples x nominal sample period / blocks.
+        k, nbytes = (("memmove_ip_direct", down) if role == "leecher0"
+                     else ("memmove_fsb_direct", up))
+        if nbytes:
+            r["%s_%s_ns_per_block" % (role, k)] = pm[k] / freq * 1e9 / (nbytes / BLOCK)
+        if pm["net_samples"] and r.get("%s_net_cpu_s" % role):
+            # Samples against schedstat on-CPU time; below 1 when perf missed time.
+            r["%s_perf_coverage" % role] = pm["net_samples"] / freq / r["%s_net_cpu_s" % role]
     return r
 
 
@@ -185,12 +205,16 @@ METRICS = [
     ("leecher0_rate_mib_s", "leecher0 rate MiB/s", "%.0f"),
     ("leecher1_rate_mib_s", "leecher1 rate MiB/s", "%.0f"),
     ("seeder_net_cpu_s", "seeder net thread on-CPU s", "%.2f"),
+    ("seeder_net_asleep_pct", "seeder net thread asleep % of wall", "%.1f"),
+    ("seeder_net_vcs_per_s", "seeder net thread voluntary cs/s", "%.0f"),
     ("seeder_net_rq_s", "seeder net thread run-queue wait s", "%.2f"),
     ("seeder_up_gib", "seeder payload sent GiB", "%.2f"),
     ("seeder_down_gib", "seeder payload received GiB", "%.3f"),
     ("seeder_net_cpu_per_gib", "seeder net thread CPU s/GiB", "%.3f"),
     ("seeder_aio_cpu_per_gib", "seeder aio workers CPU s/GiB", "%.3f"),
     ("leecher0_net_cpu_s", "leecher0 net thread on-CPU s", "%.2f"),
+    ("leecher0_net_asleep_pct", "leecher0 net thread asleep % of wall", "%.1f"),
+    ("leecher0_net_vcs_per_s", "leecher0 net thread voluntary cs/s", "%.0f"),
     ("leecher0_net_rq_s", "leecher0 net thread run-queue wait s", "%.2f"),
     ("leecher0_down_gib", "leecher0 payload received GiB", "%.2f"),
     ("leecher0_up_gib", "leecher0 payload sent GiB", "%.2f"),
@@ -209,19 +233,30 @@ METRICS = [
     ("seeder_perf_memmove_fsb_direct_pct", "seeder memmove <- fill_send_buffer %", "%.1f"),
     ("seeder_perf_memmove_fsb_any_pct", "seeder memmove under fill_send_buffer (any depth) %",
      "%.1f"),
+    ("seeder_memmove_fsb_direct_ns_per_block", "seeder memmove <- fill_send_buffer ns/block sent",
+     "%.0f"),
+    ("leecher0_perf_memmove_ip_direct", "leecher0 memmove <- incoming_piece samples", "%.0f"),
+    ("leecher0_perf_memmove_ip_direct_pct", "leecher0 memmove <- incoming_piece %", "%.1f"),
+    ("leecher0_memmove_ip_direct_ns_per_block",
+     "leecher0 memmove <- incoming_piece ns/block received", "%.0f"),
+    ("seeder_perf_coverage", "seeder perf samples / schedstat on-CPU", "%.2f"),
+    ("leecher0_perf_coverage", "leecher0 perf samples / schedstat on-CPU", "%.2f"),
 ]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image-mib", type=float, default=3072)
+    ap.add_argument("--freq", type=float, default=1999, help="perf sample frequency in Hz")
+    ap.add_argument("--baseline", default="E")
+    ap.add_argument("--order", default="", help="variant order, comma separated")
     ap.add_argument("out_dir")
     args = ap.parse_args()
     runs = []
     for e in sorted(os.listdir(args.out_dir)):
         d = os.path.join(args.out_dir, e)
         if os.path.isdir(d) and os.path.exists(os.path.join(d, "variant.txt")):
-            runs.append(run_metrics(d, args.image_mib))
+            runs.append(run_metrics(d, args.image_mib, args.freq))
     with open(os.path.join(args.out_dir, "runs.json"), "w") as f:
         json.dump(runs, f, indent=1, sort_keys=True)
     by = collections.defaultdict(list)
@@ -231,11 +266,24 @@ def main():
         if v not in by:
             order.append(v)
         by[v].append(r)
-    order = [BASELINE] + [v for v in order if v != BASELINE] if BASELINE in by else order
+    BASELINE = args.baseline
+    if args.order:
+        order = [v for v in args.order.split(",") if v in by] + [
+            v for v in order if v not in args.order.split(",")]
+    elif BASELINE in by:
+        order = [BASELINE] + [v for v in order if v != BASELINE]
 
     p = print
     p("## Picker probe results")
     p()
+    try:
+        with open(os.path.join(args.out_dir, "cpu.txt")) as f:
+            p("Runner CPU: %s; %s" % (f.read().strip(), " ".join(
+                "%s=%s" % i for i in kv(os.path.join(args.out_dir, "meta.txt")).items()
+                if i[0] == "replica")))
+        p()
+    except OSError:
+        pass
     p("Variants:")
     for v in order:
         r = by[v][0]
