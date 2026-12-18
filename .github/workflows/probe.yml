@@ -1,0 +1,107 @@
+name: Probe
+
+# One-time experiment: piece size and request queue depth against the CPU
+# cost of the network thread. All runs share one runner, so they share one CPU.
+on:
+  push:
+    branches:
+      - 'probe/**'
+
+permissions:
+  contents: read
+
+jobs:
+  picker-probe:
+    name: Picker probe (RAM, perf profile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Same flags as the RAM perf profile entry.
+      - name: Build EZIO
+        uses: ./.github/actions/build
+        with:
+          cxx-flags: -g -fno-omit-frame-pointer
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get -y update
+          sudo apt-get install -y --no-install-recommends \
+            python3-libtorrent python3-grpcio python3-grpc-tools openssl opentracker
+          sudo systemctl stop opentracker || true
+          nproc
+          free -m
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          dpkg -l 'libtorrent-rasterbar*' | grep '^ii' || true
+
+      - name: Install perf
+        id: perf
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          kver="$(uname -r)"
+          sudo apt-get install -y --no-install-recommends libc6-dbg
+          sudo apt-get install -y --no-install-recommends linux-perf ||
+            sudo apt-get install -y --no-install-recommends "linux-tools-$kver" linux-tools-common ||
+            sudo apt-get install -y --no-install-recommends linux-tools-generic linux-tools-common
+          perf_bin=
+          for c in "$(command -v perf || true)" "/usr/lib/linux-tools/$kver/perf" \
+            /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/bin/perf_*; do
+            if [ -x "$c" ] && "$c" --version; then
+              perf_bin="$c"
+              break
+            fi
+          done
+          if [ -z "$perf_bin" ]; then
+            echo "::error::no working perf binary for kernel $kver"
+            exit 1
+          fi
+          echo "perf-bin=$perf_bin" >> "$GITHUB_OUTPUT"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 \
+            kernel.perf_event_mlock_kb=65536
+
+      - name: Install libtorrent debug symbols
+        continue-on-error: true
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          lib="$(ldconfig -p | awk '/libtorrent-rasterbar\.so\./ {print $NF; exit}')"
+          pkg="$(dpkg -S "$(realpath "$lib")" | cut -d: -f1)"
+          echo "libtorrent: $lib in package $pkg"
+          sudo apt-get install -y --no-install-recommends ubuntu-dbgsym-keyring
+          codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          printf 'Types: deb\nURIs: http://ddebs.ubuntu.com/\nSuites: %s %s-updates\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-dbgsym-keyring.gpg\n' \
+            "$codename" "$codename" | sudo tee /etc/apt/sources.list.d/ddebs.sources
+          sudo apt-get -y update
+          sudo apt-get install -y --no-install-recommends "$pkg-dbgsym"
+
+      - name: Run the probe
+        env:
+          EZIO_BIN: build/ezio
+          PERF: ${{ steps.perf.outputs.perf-bin }}
+        run: |
+          OUT_DIR="$RUNNER_TEMP/probe_logs" BASE_DIR="$RUNNER_TEMP/probe_tmpfs" \
+            SCRATCH_DIR="$RUNNER_TEMP/probe_scratch" tests/ci/probe_picker.sh
+
+      - name: Write job summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/probe_logs/results.md"
+          if [ -f "$f" ]; then
+            cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No results." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: picker-probe-logs
+          path: ${{ runner.temp }}/probe_logs
+          retention-days: 14
+          if-no-files-found: warn

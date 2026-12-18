@@ -35,6 +35,14 @@
 #   PROFILE_DELAY   seconds after the leechers are added before perf starts
 #                   recording (default: 5); it stops when the transfer ends
 #   PROFILE_FREQ    perf sample frequency in Hz (default: 999)
+#   PERF_DIR        perf data files (default: WORK_DIR/perf)
+#   PIECE_SIZE_MIB  torrent piece size in MiB (default: 16)
+#   IMAGE_FILE, TORRENT_FILE, IMAGE_SHA256
+#                   probe only: use this image, torrent and image SHA-256
+#                   instead of making new ones (all three or none)
+#   PROBE_ANNOTATE=1
+#                   probe only: write perf annotate of request_a_block and
+#                   add_blocks_downloading of leecher0 to LOG_DIR
 #
 # Needs: opentracker, python3 with libtorrent and grpc_tools (a venv with
 # grpcio is made if grpc is missing), openssl, sha256sum.
@@ -63,17 +71,23 @@ TRACKER_PORT=6979
 NAMES=(seeder leecher0 leecher1)
 GRPC=(127.0.0.1:50061 127.0.0.1:50062 127.0.0.1:50063)
 BT=(6891 6892 6893)
-PIECE_SIZE=$((16 * 1024 * 1024))
+PIECE_SIZE=$((${PIECE_SIZE_MIB:-16} * 1024 * 1024))
+IMAGE_FILE="${IMAGE_FILE:-}"
+TORRENT_FILE="${TORRENT_FILE:-}"
+IMAGE_SHA256="${IMAGE_SHA256:-}"
+PROBE_ANNOTATE="${PROBE_ANNOTATE:-0}"
+REUSE=0
+[[ -z "$IMAGE_FILE" ]] || REUSE=1
 # The single torrent file is named by its disk offset (0).
-IMAGE="$WORK_DIR/0000000000000000"
-TORRENT="$WORK_DIR/test.torrent"
+IMAGE="${IMAGE_FILE:-$WORK_DIR/0000000000000000}"
+TORRENT="${TORRENT_FILE:-$WORK_DIR/test.torrent}"
 TARGETS=("$IMAGE" "$WORK_DIR/leecher0.img" "$WORK_DIR/leecher1.img")
 PIDS=()
 EZIO_PIDS=()
 # Instances that perf records (indexes into NAMES) and their perf pids.
 PROFILED=(0 1)
 PERF_PIDS=()
-PERF_DIR="$WORK_DIR/perf"
+PERF_DIR="${PERF_DIR:-$WORK_DIR/perf}"
 
 mkdir -p "$WORK_DIR" "$LOG_DIR"
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
@@ -125,8 +139,9 @@ if [[ "$EZIO_PROFILE" == 1 ]]; then
 	mkdir -p "$PERF_DIR"
 fi
 
-# Image + two targets need 3 x size; keep 256 MiB of headroom.
-need_kib=$(((3 * IMAGE_SIZE_MIB + 256) * 1024))
+# Image + two targets need 3 x size (2 x with a reused image); keep 256 MiB
+# of headroom.
+need_kib=$((((3 - REUSE) * IMAGE_SIZE_MIB + 256) * 1024))
 free_kib=$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')
 log "work dir $WORK_DIR: free $((free_kib / 1024)) MiB, need $((need_kib / 1024)) MiB"
 ((free_kib >= need_kib)) || die "not enough free space in $WORK_DIR"
@@ -191,19 +206,42 @@ sched_snapshot() {
 	} > "$out"
 }
 
-# --- Image, torrent, tracker ----------------------------------------------
-log "create ${IMAGE_SIZE_MIB} MiB image (AES-256-CTR keystream, random key)"
-# openssl ends with SIGPIPE when head closes the pipe.
-set +o pipefail
-openssl enc -aes-256-ctr -nosalt -pass "pass:$(head -c 32 /dev/urandom | base64)" \
-	< /dev/zero 2> /dev/null | head -c "$((IMAGE_SIZE_MIB * 1024 * 1024))" > "$IMAGE"
-set -o pipefail
-[[ $(stat -c %s "$IMAGE") == $((IMAGE_SIZE_MIB * 1024 * 1024)) ]] || die "image size is wrong"
+# probe_annotate <perf.data> <out dir>: perf annotate of the two picker
+# functions. The picker runs on the network thread only.
+probe_annotate() {
+	local data="$1" out="$2" pat sym f
+	for pat in request_a_block add_blocks_downloading; do
+		f="$out/perf_annotate_leecher0_$pat.txt"
+		sym=$("$PERF" report -i "$data" --stdio --no-children -g none --sort sym 2> /dev/null |
+			grep -F "$pat" | head -n 1 | sed 's/.*\[\.\] //; s/[[:space:]]*$//') || true
+		echo "symbol: ${sym:-not found}" > "$f"
+		if [[ -n "$sym" ]]; then
+			"$PERF" annotate -i "$data" --stdio -l -s "$sym" >> "$f" 2>&1 || true
+		fi
+	done
+}
 
-ctl mktorrent "$IMAGE" "$TORRENT" "$PIECE_SIZE" \
-	"http://127.0.0.1:$TRACKER_PORT/announce" | tee "$LOG_DIR/torrent_info.txt"
+# --- Image, torrent, tracker ----------------------------------------------
+if ((REUSE)); then
+	[[ -s "$IMAGE" && -s "$TORRENT" && -n "$IMAGE_SHA256" ]] ||
+		die "IMAGE_FILE, TORRENT_FILE and IMAGE_SHA256 must all be set"
+	log "reuse image $IMAGE and torrent $TORRENT"
+	ctl info "$TORRENT" | tee "$LOG_DIR/torrent_info.txt"
+	IMAGE_SHA="$IMAGE_SHA256"
+else
+	log "create ${IMAGE_SIZE_MIB} MiB image (AES-256-CTR keystream, random key)"
+	# openssl ends with SIGPIPE when head closes the pipe.
+	set +o pipefail
+	openssl enc -aes-256-ctr -nosalt -pass "pass:$(head -c 32 /dev/urandom | base64)" \
+		< /dev/zero 2> /dev/null | head -c "$((IMAGE_SIZE_MIB * 1024 * 1024))" > "$IMAGE"
+	set -o pipefail
+	[[ $(stat -c %s "$IMAGE") == $((IMAGE_SIZE_MIB * 1024 * 1024)) ]] || die "image size is wrong"
+
+	ctl mktorrent "$IMAGE" "$TORRENT" "$PIECE_SIZE" \
+		"http://127.0.0.1:$TRACKER_PORT/announce" | tee "$LOG_DIR/torrent_info.txt"
+	IMAGE_SHA=$(sha256sum "$IMAGE" | awk '{print $1}')
+fi
 INFO_HASH=$(awk -F= '/^info_hash=/ {print $2}' "$LOG_DIR/torrent_info.txt")
-IMAGE_SHA=$(sha256sum "$IMAGE" | awk '{print $1}')
 log "image sha256 $IMAGE_SHA"
 
 # Whitelist mode: opentracker rejects announces for other info-hashes.
@@ -296,6 +334,11 @@ if [[ "$EZIO_PROFILE" == 1 ]]; then
 	done
 	log "perf started with events off; it records from ${PROFILE_DELAY} s after the leechers are added to the end of the transfer, ${PROFILE_FREQ} Hz"
 fi
+# Transfer start snapshots for the whole-transfer counters (probe).
+for i in 0 1 2; do
+	sched_snapshot "$LOG_DIR/proc_sched_${NAMES[$i]}_t0.txt" "${EZIO_PIDS[$i]}"
+	ctl bytes "${GRPC[$i]}" > "$LOG_DIR/bytes_${NAMES[$i]}_t0.txt" || true
+done
 t_start=$(date +%s.%N)
 MEM_PID=
 if [[ "$EZIO_PROFILE" == 1 ]]; then
@@ -308,10 +351,12 @@ if [[ "$EZIO_PROFILE" == 1 ]]; then
 	MEM_PID=$!
 	PIDS+=($!)
 fi
+# The probe starts perf before the adds, so it covers the whole transfer.
+[[ "$EZIO_PROFILE" != 1 ]] || touch "$PERF_DIR/go"
 ctl add "${GRPC[1]}" "$TORRENT" "${TARGETS[1]}"
 ctl add "${GRPC[2]}" "$TORRENT" "${TARGETS[2]}"
-[[ "$EZIO_PROFILE" != 1 ]] || touch "$PERF_DIR/go"
 log "leechers added, waiting (timeout ${TIMEOUT} s)"
+t_wait=$(date +%s.%N)
 ctl wait "$TIMEOUT" "${GRPC[1]}" "${GRPC[2]}" | tee "$LOG_DIR/wait.log" || rc=1
 t_end=$(date +%s.%N)
 if [[ "$EZIO_PROFILE" == 1 ]]; then
@@ -339,6 +384,9 @@ for pid in "${PERF_PIDS[@]}"; do
 	wait "$pid" 2> /dev/null || true
 done
 seeder_up=$(ctl uploaded "${GRPC[0]}") || seeder_up=0
+for i in 0 1 2; do
+	ctl bytes "${GRPC[$i]}" > "$LOG_DIR/bytes_${NAMES[$i]}_end.txt" || true
+done
 for i in 0 1 2; do
 	proc_snapshot "$LOG_DIR/proc_end_${NAMES[$i]}.txt" "${EZIO_PIDS[$i]}" || true
 done
@@ -418,10 +466,14 @@ if [[ "$EZIO_PROFILE" == 1 ]]; then
 	else
 		storage="a file system on the runner disk; page cache dropped before the transfer if sudo works"
 	fi
+	if [[ "$PROBE_ANNOTATE" == 1 && -s "$PERF_DIR/leecher0.data" ]]; then
+		probe_annotate "$PERF_DIR/leecher0.data" "$LOG_DIR"
+	fi
 	if ((${#inputs[@]})); then
 		log "perf summary for: ${inputs[*]}"
 		if ! "$PY" "$REPO/tests/ci/perf_summary.py" --perf "$PERF" --freq "$PROFILE_FREQ" \
-			--proc-dir "$LOG_DIR" --folded-dir "$LOG_DIR" --storage "$storage" "${inputs[@]}" \
+			--proc-dir "$LOG_DIR" --folded-dir "$LOG_DIR" --folded-max-mib "${FOLDED_MAX_MIB:-20}" \
+				--storage "$storage" "${inputs[@]}" \
 			> "$LOG_DIR/perf_summary.md" 2> "$LOG_DIR/perf_summary.log"; then
 			log "ERROR: perf summary failed or a network thread has no samples"
 			cat "$LOG_DIR/perf_summary.log"
@@ -431,6 +483,8 @@ if [[ "$EZIO_PROFILE" == 1 ]]; then
 fi
 
 awk -v a="$t_start" -v b="$t_end" 'BEGIN { printf "wall=%.1f\n", b - a }' > "$LOG_DIR/meta.txt"
+echo "t_start=$t_start t_wait=$t_wait t_end=$t_end piece_size=$PIECE_SIZE" \
+	"request_queue=${EZIO_PROBE_MAX_OUT_REQUEST_QUEUE:-default}" >> "$LOG_DIR/meta.txt"
 echo "seeder_up_bytes=$seeder_up upload_limit_mib=$SEEDER_UPLOAD_LIMIT_MIB" >> "$LOG_DIR/meta.txt"
 
 # The seeder's payload upload over the whole transfer must follow the limit.

@@ -6,6 +6,8 @@
 
 #include <libtorrent/extensions/ut_pex.hpp>
 
+#include <cstdlib>
+
 #include "raw_disk_io.hpp"
 
 namespace
@@ -76,6 +78,19 @@ lt::session_params app::make_session_params(const config &cfg)
 	// Close a connection after 60 s with no interest in both directions
 	// (libtorrent default: 600), so that peers with the same pieces dial others.
 	p.set_int(lt::settings_pack::inactivity_timeout, 60);
+
+	// Probe only: request queue depth. The remote's "reqq" (its
+	// max_allowed_in_request_queue) replaces max_out_request_queue, so set both.
+	if (char const *q = std::getenv("EZIO_PROBE_MAX_OUT_REQUEST_QUEUE")) {
+		int const depth = std::atoi(q);
+		if (depth > 0) {
+			p.set_int(lt::settings_pack::max_out_request_queue, depth);
+			p.set_int(lt::settings_pack::max_allowed_in_request_queue, depth);
+		}
+	}
+	spdlog::info("Request queue: max_out_request_queue={} max_allowed_in_request_queue={}",
+		p.get_int(lt::settings_pack::max_out_request_queue),
+		p.get_int(lt::settings_pack::max_allowed_in_request_queue));
 
 	// unified_cache size from config (default 512MB)
 	// Note: cache_size is deprecated but still used by raw_disk_io

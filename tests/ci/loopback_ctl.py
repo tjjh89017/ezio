@@ -2,6 +2,8 @@
 """Helpers for loopback_test.sh.
 
 loopback_ctl.py mktorrent <image> <out> <piece_size> <tracker_url>
+loopback_ctl.py info <torrent>
+loopback_ctl.py bytes <grpc_addr>
 loopback_ctl.py add <grpc_addr> <torrent> <target> [seed]
 loopback_ctl.py wait <timeout_s> <grpc_addr>...
 loopback_ctl.py uploaded <grpc_addr>
@@ -26,6 +28,14 @@ def mktorrent(image, out, piece, tracker):
         f.write(lt.bencode(ct.generate()))
     print("pieces=%d piece_size=%d name=%s" % (fs.num_pieces(), fs.piece_length(), fs.file_name(0)))
     print("info_hash=%s" % lt.torrent_info(out).info_hash())
+
+
+def info(torrent):
+    import libtorrent as lt
+    ti = lt.torrent_info(torrent)
+    print("pieces=%d piece_size=%d name=%s" % (ti.num_pieces(), ti.piece_length(),
+                                                ti.files().file_name(0)))
+    print("info_hash=%s" % ti.info_hash())
 
 
 def stub(addr):
@@ -72,6 +82,15 @@ def wait(timeout, *addrs):
         time.sleep(0.2)
 
 
+def bytes_(addr):
+    """Print the payload bytes downloaded and uploaded, summed over torrents."""
+    import ezio_pb2
+    ts = stub(addr).GetTorrentStatus(ezio_pb2.UpdateRequest(), timeout=10).torrents
+    print("payload_down=%d payload_up=%d" % (
+        sum(t.total_payload_download for t in ts.values()),
+        sum(t.total_payload_upload for t in ts.values())))
+
+
 def uploaded(addr):
     """Print the payload bytes the node has uploaded, summed over its torrents."""
     import ezio_pb2
@@ -90,8 +109,8 @@ def shutdown(addr):
 
 
 def main():
-    cmds = {"mktorrent": mktorrent, "add": add, "wait": wait, "uploaded": uploaded,
-            "shutdown": shutdown}
+    cmds = {"mktorrent": mktorrent, "info": info, "add": add, "wait": wait,
+            "uploaded": uploaded, "bytes": bytes_, "shutdown": shutdown}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
     cmds[sys.argv[1]](*sys.argv[2:])
