@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   # Build check on Debian sid, the current Ubuntu LTS and the Ubuntu
-  # development release; the gate for all other jobs.
+  # development release; build-required gates all other jobs on it.
   build:
     name: build (${{ matrix.image }})
     runs-on: ubuntu-latest
@@ -46,7 +46,7 @@ jobs:
 
   loopback:
     name: ${{ matrix.name }}
-    needs: build
+    needs: build-required
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -86,7 +86,7 @@ jobs:
   # The loopback link is far faster than 40 MiB/s, so the limit must bind.
   loopback-rate-limit:
     name: Loopback (optimized build, upload rate limit)
-    needs: build
+    needs: build-required
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -105,8 +105,8 @@ jobs:
           summary-title: Loopback (optimized build, upload rate limit 40 MiB/s)
           artifact-name: loopback-logs-rate-limit
 
-  # Single required check for the end-to-end tests; it stays stable when the
-  # loopback matrix changes.
+  # Single required check for the build matrix; it fails unless every build
+  # entry succeeded, and every later job needs it.
   build-required:
     name: build-required
     needs: build
@@ -121,25 +121,28 @@ jobs:
           echo "build=$BUILD"
           [ "$BUILD" = success ]
 
+  # Single required check for the end-to-end tests; it stays stable when the
+  # loopback matrix changes.
   e2e-required:
     name: e2e-required
-    needs: [build, loopback, loopback-rate-limit]
+    needs: [loopback, loopback-rate-limit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # A failed build skips the loopback jobs; "skipped" is not "success",
+      # so the gate fails then too.
       - name: Check the results
         env:
-          BUILD: ${{ needs.build.result }}
           LOOPBACK: ${{ needs.loopback.result }}
           RATE_LIMIT: ${{ needs.loopback-rate-limit.result }}
         run: |
-          echo "build=$BUILD loopback=$LOOPBACK loopback-rate-limit=$RATE_LIMIT"
-          [ "$BUILD" = success ] && [ "$LOOPBACK" = success ] && [ "$RATE_LIMIT" = success ]
+          echo "loopback=$LOOPBACK loopback-rate-limit=$RATE_LIMIT"
+          [ "$LOOPBACK" = success ] && [ "$RATE_LIMIT" = success ]
 
   codeql:
     name: CodeQL (${{ matrix.language }})
-    needs: build
+    needs: build-required
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
