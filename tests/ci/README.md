@@ -44,7 +44,7 @@ The workflow job also has its own timeout (45 minutes).
 | `Loopback (perf profile)` | `build-required` | `Release` build with `-g -fno-omit-frame-pointer`, 8 GiB image on the runner disk, `EZIO_PROFILE=1`; informational, not in `e2e-required` |
 | `Loopback (perf profile, RAM)` | `build-required` | as above, 3072 MiB image on a 9.5 GiB tmpfs, perf at 1999 Hz from 1 s after the start (`WORK_TMPFS_MIB`); informational, not in `e2e-required` |
 | `e2e-required` | the loopback jobs | fails unless every job it needs succeeded |
-| `CodeQL (c-cpp)`, `CodeQL (python)` | `build-required` | CodeQL `security-extended` analysis |
+| `CodeQL (c-cpp)`, `CodeQL (python)` | `build-required` | CodeQL `security-extended` analysis with `build-mode: none`; for C/C++ the job installs the build dependencies (headers) and generates the protobuf and gRPC sources first |
 
 The chain is `build` -> `build-required` -> `loopback`,
 `loopback-rate-limit`, `loopback-perf`, `codeql` -> `e2e-required`
@@ -64,13 +64,25 @@ entries). `e2e-required` does not wait for a job that is not in its
 of the gate. The loopback jobs run on the runner itself
 (`ubuntu-latest`), so the test covers the runner's distribution only.
 
+`CodeQL (c-cpp)` uses `build-mode: none`. On a pull request the CodeQL
+action then builds an overlay (incremental) database on top of a cached
+base database from `master`; with `build-mode: manual` it cannot and
+warns "Cannot build an overlay database because build-mode is set to
+"manual"". Without a build, CodeQL takes the headers from the system
+include directories and the workspace, so the job installs the build
+dependencies and runs `protoc` for `ezio.proto` before the analysis. A
+comparison run extracted the same 22 EZIO source files and headers and
+the 4 generated protobuf and gRPC files as the traced `manual` build,
+with no extraction warnings.
+
 Two composite actions hold the steps that the jobs share:
 
 - `.github/actions/build`: installs the build dependencies (with `sudo`
   on the runner, without it as root in a container), then runs `cmake`
   and builds into `build/`. Inputs: `build-type` (default
-  `Release`), `tsan` (`ON`/`OFF`, default `OFF`) and `cxx-flags` (extra
-  `CMAKE_CXX_FLAGS`, added to the flags of the build type).
+  `Release`), `tsan` (`ON`/`OFF`, default `OFF`), `cxx-flags` (extra
+  `CMAKE_CXX_FLAGS`, added to the flags of the build type) and `build`
+  (`false` installs the dependencies only, for CodeQL).
 - `.github/actions/loopback-test`: installs the test dependencies, runs
   `loopback_test.sh` on `build/ezio`, writes `summary.md` to the job
   summary and uploads the log directory as an artifact (7 days). Inputs:
