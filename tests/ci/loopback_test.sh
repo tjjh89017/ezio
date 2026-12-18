@@ -16,10 +16,25 @@
 #                   start the seeder with --upload-rate-limit <value>; the run
 #                   fails if the seeder's average payload upload rate is not
 #                   within 0.7x to 1.3x of it (default: 0, no limit, no check)
-#   KEEP_WORK=1     keep WORK_DIR after the run
+#   KEEP_WORK=1     keep WORK_DIR after the run (not with WORK_TMPFS_MIB)
+#   WORK_TMPFS_MIB  mount a tmpfs of this size on WORK_DIR (needs sudo), so
+#                   the image and the targets are in RAM; the run stops early
+#                   if MemAvailable is below 3 x the image + PROC_MARGIN_MIB.
+#                   It is unmounted at exit (default: 0, no tmpfs)
+#   PROC_MARGIN_MIB memory for the three ezio processes in that check
+#                   (default: 3072)
 #   EZIO_TSAN=1     the binary has ThreadSanitizer: each instance writes its
 #                   reports to LOG_DIR/tsan_<name>.<pid>; a report with an
 #                   EZIO frame in an access stack fails the run
+#   EZIO_PROFILE=1  record a perf CPU profile (cpu-clock, frame-pointer call
+#                   graphs) and /proc scheduling counters of the seeder and
+#                   leecher0 during the transfer; write LOG_DIR/perf_summary.md
+#                   and the folded stacks; the run fails if perf records
+#                   nothing or a network thread has no samples
+#   PERF            perf binary (default: perf)
+#   PROFILE_DELAY   seconds after the leechers are added before perf starts
+#                   recording (default: 5); it stops when the transfer ends
+#   PROFILE_FREQ    perf sample frequency in Hz (default: 999)
 #
 # Needs: opentracker, python3 with libtorrent and grpc_tools (a venv with
 # grpcio is made if grpc is missing), openssl, sha256sum.
@@ -36,6 +51,13 @@ TIMEOUT="${TIMEOUT:-600}"
 EZIO_EXTRA="${EZIO_EXTRA:-}"
 EZIO_TSAN="${EZIO_TSAN:-0}"
 SEEDER_UPLOAD_LIMIT_MIB="${SEEDER_UPLOAD_LIMIT_MIB:-0}"
+EZIO_PROFILE="${EZIO_PROFILE:-0}"
+PERF="${PERF:-perf}"
+PROFILE_DELAY="${PROFILE_DELAY:-5}"
+PROFILE_FREQ="${PROFILE_FREQ:-999}"
+WORK_TMPFS_MIB="${WORK_TMPFS_MIB:-0}"
+PROC_MARGIN_MIB="${PROC_MARGIN_MIB:-3072}"
+TMPFS_MOUNTED=0
 
 TRACKER_PORT=6979
 NAMES=(seeder leecher0 leecher1)
@@ -48,6 +70,10 @@ TORRENT="$WORK_DIR/test.torrent"
 TARGETS=("$IMAGE" "$WORK_DIR/leecher0.img" "$WORK_DIR/leecher1.img")
 PIDS=()
 EZIO_PIDS=()
+# Instances that perf records (indexes into NAMES) and their perf pids.
+PROFILED=(0 1)
+PERF_PIDS=()
+PERF_DIR="$WORK_DIR/perf"
 
 mkdir -p "$WORK_DIR" "$LOG_DIR"
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
@@ -67,13 +93,37 @@ cleanup() {
 	for pid in "${PIDS[@]}"; do
 		wait "$pid" 2> /dev/null || true
 	done
+	if ((TMPFS_MOUNTED)); then
+		sudo -n umount "$WORK_DIR" || log "ERROR: cannot unmount the tmpfs on $WORK_DIR"
+	fi
 	if [[ "${KEEP_WORK:-0}" != 1 ]]; then
-		rm -rf "$WORK_DIR"
+		rm -rf "$WORK_DIR" || true
 	fi
 }
 trap cleanup EXIT
 
+# meminfo <file>: memory and swap of the runner, in kB.
+meminfo() {
+	grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo > "$1"
+}
+
+if ((WORK_TMPFS_MIB > 0)); then
+	avail_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+	need_mib=$((3 * IMAGE_SIZE_MIB + PROC_MARGIN_MIB))
+	log "MemAvailable $avail_mib MiB, need $need_mib MiB (3 x ${IMAGE_SIZE_MIB} MiB image + ${PROC_MARGIN_MIB} MiB for the processes)"
+	((avail_mib >= need_mib)) ||
+		die "not enough memory for a tmpfs run: MemAvailable $avail_mib MiB < $need_mib MiB; use a smaller IMAGE_SIZE_MIB"
+	sudo -n mount -t tmpfs -o "size=${WORK_TMPFS_MIB}m,mode=0700,uid=$(id -u),gid=$(id -g)" \
+		tmpfs "$WORK_DIR" || die "cannot mount a tmpfs on $WORK_DIR"
+	TMPFS_MOUNTED=1
+	log "tmpfs of ${WORK_TMPFS_MIB} MiB mounted on $WORK_DIR"
+fi
+
 [[ -x "$EZIO_BIN" ]] || die "ezio binary not found: $EZIO_BIN"
+if [[ "$EZIO_PROFILE" == 1 ]]; then
+	command -v "$PERF" > /dev/null || die "perf not found: $PERF"
+	mkdir -p "$PERF_DIR"
+fi
 
 # Image + two targets need 3 x size; keep 256 MiB of headroom.
 need_kib=$(((3 * IMAGE_SIZE_MIB + 256) * 1024))
@@ -113,6 +163,34 @@ proc_snapshot() {
 	} > "$out"
 }
 
+# sched_snapshot <file> <pid>: scheduling and resource counters for the
+# profile window. Line formats:
+#   "time <epoch seconds>"
+#   "proc <key> <value>": syscr, syscw, read_bytes, write_bytes (/proc/<pid>/io),
+#     VmHWM, VmRSS in kB (status), minflt, majflt (stat)
+#   "thread <tid> <comm> <on-CPU ns> <run-queue wait ns> <timeslices>
+#     <voluntary_ctxt_switches> <nonvoluntary_ctxt_switches>"
+sched_snapshot() {
+	local out="$1" pid="$2" t comm sched vol nonvol
+	{
+		echo "time $(date +%s.%N)"
+		awk '$1 ~ /^(syscr|syscw|read_bytes|write_bytes):$/ {sub(":", "", $1); print "proc", $1, $2}' \
+			"/proc/$pid/io" 2> /dev/null || true
+		awk '$1 ~ /^(VmHWM|VmRSS):$/ {sub(":", "", $1); print "proc", $1, $2}' \
+			"/proc/$pid/status" 2> /dev/null || true
+		# Fields after "(comm) ": minflt is 8th, majflt is 10th
+		sed 's/.*) //' "/proc/$pid/stat" 2> /dev/null |
+			awk '{print "proc minflt", $8; print "proc majflt", $10}' || true
+		for t in /proc/"$pid"/task/*; do
+			comm=$(tr ' ' '_' < "$t/comm" 2> /dev/null) || continue
+			sched=$(cat "$t/schedstat" 2> /dev/null) || continue
+			vol=$(awk '/^voluntary_ctxt_switches:/ {print $2}' "$t/status" 2> /dev/null) || continue
+			nonvol=$(awk '/^nonvoluntary_ctxt_switches:/ {print $2}' "$t/status" 2> /dev/null) || continue
+			echo "thread ${t##*/} $comm $sched $vol $nonvol"
+		done
+	} > "$out"
+}
+
 # --- Image, torrent, tracker ----------------------------------------------
 log "create ${IMAGE_SIZE_MIB} MiB image (AES-256-CTR keystream, random key)"
 # openssl ends with SIGPIPE when head closes the pipe.
@@ -140,7 +218,10 @@ for t in "${TARGETS[@]:1}"; do
 done
 # Optional: needs passwordless sudo (skipped in a container).
 sync
-if echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null 2>&1; then
+if ((TMPFS_MOUNTED)); then
+	# tmpfs pages cannot be dropped; the image stays in RAM anyway.
+	log "page cache not dropped (tmpfs), skipped"
+elif echo 3 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null 2>&1; then
 	log "page cache dropped"
 else
 	log "page cache not dropped (no sudo), skipped"
@@ -184,12 +265,79 @@ sleep 1
 for i in 0 1 2; do
 	proc_snapshot "$LOG_DIR/proc_start_${NAMES[$i]}.txt" "${EZIO_PIDS[$i]}"
 done
+if [[ "$EZIO_PROFILE" == 1 ]]; then
+	# perf attaches to all threads with the events off (-D -1), which can take
+	# seconds, so it starts before the transfer. PROFILE_DELAY s after the
+	# leechers are added (the "go" file), the "enable" command on the control
+	# fifo starts the recording; the /proc start snapshot follows its ack, so
+	# perf and /proc cover the same window.
+	for i in "${PROFILED[@]}"; do
+		(
+			name="${NAMES[$i]}"
+			pid="${EZIO_PIDS[$i]}"
+			ctl_fifo="$PERF_DIR/$name.ctl"
+			ack_fifo="$PERF_DIR/$name.ack"
+			mkfifo "$ctl_fifo" "$ack_fifo"
+			"$PERF" record -e cpu-clock -F "$PROFILE_FREQ" -g -p "$pid" -D -1 \
+				--control "fifo:$ctl_fifo,$ack_fifo" -o "$PERF_DIR/$name.data" &
+			perf_pid=$!
+			echo "$perf_pid" > "$PERF_DIR/$name.pid"
+			exec 3> "$ctl_fifo" 4< "$ack_fifo"
+			until [[ -e "$PERF_DIR/go" ]]; do sleep 0.1; done
+			sleep "$PROFILE_DELAY"
+			echo enable >&3
+			read -r -t 60 reply <&4 || reply="no ack"
+			sched_snapshot "$LOG_DIR/proc_sched_${name}_start.txt" "$pid"
+			echo "perf enable: $reply"
+			wait "$perf_pid" || true
+		) > "$LOG_DIR/perf_record_${NAMES[$i]}.log" 2>&1 &
+		PERF_PIDS+=($!)
+		PIDS+=($!)
+	done
+	log "perf started with events off; it records from ${PROFILE_DELAY} s after the leechers are added to the end of the transfer, ${PROFILE_FREQ} Hz"
+fi
 t_start=$(date +%s.%N)
+MEM_PID=
+if [[ "$EZIO_PROFILE" == 1 ]]; then
+	meminfo "$LOG_DIR/meminfo_start.txt"
+	# MemAvailable in kB once per second, for the lowest value.
+	while :; do
+		awk '/^MemAvailable:/ {print $2}' /proc/meminfo
+		sleep 1
+	done > "$LOG_DIR/memavailable_kb.txt" &
+	MEM_PID=$!
+	PIDS+=($!)
+fi
 ctl add "${GRPC[1]}" "$TORRENT" "${TARGETS[1]}"
 ctl add "${GRPC[2]}" "$TORRENT" "${TARGETS[2]}"
+[[ "$EZIO_PROFILE" != 1 ]] || touch "$PERF_DIR/go"
 log "leechers added, waiting (timeout ${TIMEOUT} s)"
 ctl wait "$TIMEOUT" "${GRPC[1]}" "${GRPC[2]}" | tee "$LOG_DIR/wait.log" || rc=1
 t_end=$(date +%s.%N)
+if [[ "$EZIO_PROFILE" == 1 ]]; then
+	meminfo "$LOG_DIR/meminfo_end.txt"
+	kill "$MEM_PID" 2> /dev/null || true
+	wait "$MEM_PID" 2> /dev/null || true
+fi
+# Stop perf before the shutdown so that it records only the transfer; the
+# /proc end snapshot comes just before the stop. Each PERF_PIDS entry is the
+# subshell that waits for its perf.
+for i in "${PROFILED[@]}"; do
+	f="$PERF_DIR/${NAMES[$i]}.pid"
+	if [[ -s "$f" ]]; then
+		sched_snapshot "$LOG_DIR/proc_sched_${NAMES[$i]}_end.txt" "${EZIO_PIDS[$i]}"
+		kill -INT "$(cat "$f")" 2> /dev/null || true
+	fi
+done
+for pid in "${PERF_PIDS[@]}"; do
+	if ! timeout 60 tail --pid="$pid" -f /dev/null; then
+		log "ERROR: perf subshell $pid did not stop in 60 s, kill it"
+		pkill -9 -P "$pid" 2> /dev/null || true
+		kill -9 "$pid" 2> /dev/null || true
+	fi
+	# perf can exit with 130 after SIGINT; the data file check below decides.
+	wait "$pid" 2> /dev/null || true
+done
 seeder_up=$(ctl uploaded "${GRPC[0]}") || seeder_up=0
 for i in 0 1 2; do
 	proc_snapshot "$LOG_DIR/proc_end_${NAMES[$i]}.txt" "${EZIO_PIDS[$i]}" || true
@@ -248,6 +396,38 @@ if [[ "$EZIO_TSAN" == 1 ]]; then
 			rc=1
 		fi
 	done
+fi
+
+if [[ "$EZIO_PROFILE" == 1 ]]; then
+	inputs=()
+	for i in "${PROFILED[@]}"; do
+		name="${NAMES[$i]}"
+		data="$PERF_DIR/$name.data"
+		if [[ ! -s "$data" ]]; then
+			log "ERROR: perf recorded nothing for $name, see perf_record_$name.log"
+			rc=1
+			continue
+		fi
+		"$PERF" report -i "$data" --stdio --no-children --no-inline -g none --percent-limit 0.2 \
+			--sort comm,dso,sym > "$LOG_DIR/perf_report_$name.txt" 2> /dev/null ||
+			log "perf report failed for $name"
+		inputs+=("$name=$data")
+	done
+	if ((TMPFS_MOUNTED)); then
+		storage="tmpfs in RAM (${WORK_TMPFS_MIB} MiB); page cache drop skipped, tmpfs pages cannot be dropped"
+	else
+		storage="a file system on the runner disk; page cache dropped before the transfer if sudo works"
+	fi
+	if ((${#inputs[@]})); then
+		log "perf summary for: ${inputs[*]}"
+		if ! "$PY" "$REPO/tests/ci/perf_summary.py" --perf "$PERF" --freq "$PROFILE_FREQ" \
+			--proc-dir "$LOG_DIR" --folded-dir "$LOG_DIR" --storage "$storage" "${inputs[@]}" \
+			> "$LOG_DIR/perf_summary.md" 2> "$LOG_DIR/perf_summary.log"; then
+			log "ERROR: perf summary failed or a network thread has no samples"
+			cat "$LOG_DIR/perf_summary.log"
+			rc=1
+		fi
+	fi
 fi
 
 awk -v a="$t_start" -v b="$t_end" 'BEGIN { printf "wall=%.1f\n", b - a }' > "$LOG_DIR/meta.txt"

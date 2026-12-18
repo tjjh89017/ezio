@@ -41,12 +41,14 @@ The workflow job also has its own timeout (45 minutes).
 | `Loopback (ThreadSanitizer)` | `build-required` | `Debug` build with `-DEZIO_SANITIZE_THREAD=ON`, 2 GiB image |
 | `Loopback (optimized build, upload rate limit)` | `build-required` | `Release` build, 1 GiB image, `SEEDER_UPLOAD_LIMIT_MIB=40` |
 | `build-required` | `build` | fails unless every `build (...)` entry succeeded; the gate for all other jobs |
+| `Loopback (perf profile)` | `build-required` | `Release` build with `-g -fno-omit-frame-pointer`, 8 GiB image on the runner disk, `EZIO_PROFILE=1`; informational, not in `e2e-required` |
+| `Loopback (perf profile, RAM)` | `build-required` | as above, 3072 MiB image on a 9.5 GiB tmpfs, perf at 1999 Hz from 1 s after the start (`WORK_TMPFS_MIB`); informational, not in `e2e-required` |
 | `e2e-required` | the loopback jobs | fails unless every job it needs succeeded |
 | `CodeQL (c-cpp)`, `CodeQL (python)` | `build-required` | CodeQL `security-extended` analysis |
 
 The chain is `build` -> `build-required` -> `loopback`,
-`loopback-rate-limit`, `codeql` -> `e2e-required` (which needs only
-`loopback` and `loopback-rate-limit`).
+`loopback-rate-limit`, `loopback-perf`, `codeql` -> `e2e-required`
+(which needs only `loopback` and `loopback-rate-limit`).
 
 `build-required` and `e2e-required` are the checks to require on
 `master`; their names stay the same when the build matrix or the loopback
@@ -55,7 +57,11 @@ fails, `build-required` fails and GitHub skips the jobs after it; a
 skipped loopback job is not `success`, so `e2e-required` fails too
 instead of ending as skipped (a skipped required check counts as
 passed). A new loopback job must be added to the `needs` list of
-`e2e-required`. The loopback jobs run on the runner itself
+`e2e-required`; the perf profile job is the exception, because it only
+gives information and must not block a merge (both of its matrix
+entries). `e2e-required` does not wait for a job that is not in its
+`needs` list, and the result of such a job does not change the result
+of the gate. The loopback jobs run on the runner itself
 (`ubuntu-latest`), so the test covers the runner's distribution only.
 
 Two composite actions hold the steps that the jobs share:
@@ -63,16 +69,21 @@ Two composite actions hold the steps that the jobs share:
 - `.github/actions/build`: installs the build dependencies (with `sudo`
   on the runner, without it as root in a container), then runs `cmake`
   and builds into `build/`. Inputs: `build-type` (default
-  `Release`) and `tsan` (`ON`/`OFF`, default `OFF`).
+  `Release`), `tsan` (`ON`/`OFF`, default `OFF`) and `cxx-flags` (extra
+  `CMAKE_CXX_FLAGS`, added to the flags of the build type).
 - `.github/actions/loopback-test`: installs the test dependencies, runs
   `loopback_test.sh` on `build/ezio`, writes `summary.md` to the job
   summary and uploads the log directory as an artifact (7 days). Inputs:
   `image-size-mib`, `tsan` (`0`/`1`; `1` also sets
-  `vm.mmap_rnd_bits=28`), `upload-limit-mib` (empty means no limit),
-  `timeout`, `log-dir`, `summary-title` and `artifact-name`.
+  `vm.mmap_rnd_bits=28`), `profile` (`0`/`1`, see below),
+  `work-tmpfs-mib` (empty means the runner disk), `profile-delay`
+  (default 5), `profile-freq` (default 999), `upload-limit-mib`
+  (empty means no limit), `timeout`, `log-dir`,
+  `summary-title`, `artifact-name` and `retention-days` (default 7).
 
-The artifacts are `loopback-logs-optimized`, `loopback-logs-tsan` and
-`loopback-logs-rate-limit`.
+The artifacts are `loopback-logs-optimized`, `loopback-logs-tsan`,
+`loopback-logs-rate-limit`, `loopback-logs-perf` and
+`loopback-logs-perf-ram` (3 days).
 
 In the rate limit job the seeder starts with `--upload-rate-limit 40`.
 The run fails when the seeder's payload upload (`total_payload_upload`
@@ -115,6 +126,103 @@ the environment of the script; the host may need
 - Absolute numbers depend on the shared runner. A loopback run does not
   represent a real NVMe disk or a 10 Gbit/s network. Use them to spot
   large regressions, not small ones.
+
+## Perf profile
+
+The two `Loopback (perf profile...)` jobs show where a seeder and a leecher
+spend their CPU time: first the libtorrent network thread, then the
+`ezio-aio-*` disk workers and the other threads. With `profile: '1'` the
+loopback action:
+
+1. installs `perf` (`linux-perf`, else `linux-tools-$(uname -r)`, else
+   `linux-tools-generic`; the first binary that runs is used) and
+   `libc6-dbg`, so that the glibc allocator internals have names;
+2. tries to install the libtorrent debug symbols (`-dbgsym` package from
+   `ddebs.ubuntu.com`); this step may fail without failing the job, and
+   the libtorrent frames then have no names;
+3. sets `kernel.perf_event_paranoid=-1`, `kernel.kptr_restrict=0` and a
+   larger `kernel.perf_event_mlock_kb`, so that `perf` runs without root
+   and kernel frames have names;
+4. runs `loopback_test.sh` with `EZIO_PROFILE=1`.
+
+In that mode the script starts `perf record -e cpu-clock -F <freq> -g -p
+<pid> -D -1 --control fifo:...` on the seeder and on `leecher0` before
+the leechers are added; `<freq>` is `PROFILE_FREQ` (999 Hz on disk,
+1999 Hz in RAM). perf attaches to all threads with the events off (this
+can take seconds). `PROFILE_DELAY` s after the leechers are added (5 on
+disk, 1 in RAM), the script enables the events through the control fifo
+and waits for the ack. Each recording stops with SIGINT when the
+transfer ends, before the shutdown. `cpu-clock` is a software event: the
+runners are virtual machines without hardware counters. The call graphs
+use frame pointers. When perf starts and when it stops, the script also
+saves `proc_sched_<instance>_{start,end}.txt`: per thread `comm`,
+`schedstat` (on-CPU and run-queue wait time) and the context switch
+counts; per process `/proc/<pid>/io`, `VmHWM`, `VmRSS` and the page
+faults. The start snapshot follows the ack and the end snapshot comes
+just before SIGINT, so perf and `/proc` cover the same window.
+
+The disk entry keeps the test data on the runner disk; there every
+thread sleeps most of the time, because the disk limits the transfer.
+The RAM entry mounts a tmpfs on the work directory (`WORK_TMPFS_MIB`,
+unmounted at exit, also after a failure) and keeps the logs on disk.
+Before the transfer it checks that `MemAvailable` is at least 3 x the
+image plus `PROC_MARGIN_MIB` (3072) for the processes, and it skips the
+page cache drop, which has no effect on tmpfs. In this entry the CPUs
+are saturated, which is closer to a deployment on NVMe. Both entries
+save `MemAvailable` and `SwapFree` at the start and the end of the
+transfer (`meminfo_*.txt`) and `MemAvailable` once per second during it
+(`memavailable_kb.txt`); the summary shows them with the lowest value
+and warns when `SwapFree` went down by more than 16 MiB. A network
+thread with fewer than 1000 samples gets a warning line; only zero
+samples fail the job.
+
+`perf_summary.py` reads each recording through `perf script` and writes
+`perf_summary.md`, which goes to the job summary:
+
+- a Coverage section: the recorded processes, the storage of the test
+  data (runner disk or tmpfs), the recording window, the event and
+  frequency, what is not recorded, the run-queue wait share of the
+  network thread (above 10 % the runner CPUs were saturated), and the
+  runner memory and swap;
+- per instance: the network thread and its sample count, the samples
+  of the whole process by thread group, the scheduling share (on CPU,
+  run-queue wait, asleep) and context switches per thread group, and
+  the process counters (peak RSS, page faults, `syscr`/`syscw`);
+- the CPU share by category (self time of the leaf frame) of the
+  network thread and of all `ezio-aio-*` workers together: allocator,
+  memcpy, asio, kernel TCP send, kernel TCP receive, kernel file read
+  (pread), kernel file write (pwrite), kernel other, SHA, libtorrent
+  other, EZIO cache, EZIO other, other library, unknown;
+- the top 25 symbols by self time of the network thread and of the
+  workers, the samples of each thread, and the top 5 symbols of each
+  other thread group (in collapsed blocks).
+
+Every perf share is a share of on-CPU samples; the tables give the
+sample counts, so that a reader can judge the noise.
+
+The network thread has the process name `ezio`, the same as the main
+thread. The script takes the thread with the most samples whose leaf
+frame is in the libtorrent shared library, and it reports whether the
+busiest non-main `ezio` thread is the same thread. The script docstring
+gives the exact category rules.
+
+The job has no threshold on any share. It fails only when the transfer
+fails, when `perf` records nothing, or when a network thread has no
+samples. The shares are relative: the runner has 4 shared vCPUs and the
+peers talk over loopback, so the kernel TCP paths differ from a real
+network.
+
+The artifact `loopback-logs-perf` has, besides the files of every
+loopback run, `perf_summary.md`, `perf_report_<instance>.txt` (`perf
+report --stdio` by thread, object and symbol), `perf_record_<instance>.log`,
+`perf_summary.log`, the `proc_sched_*` snapshots and
+`perf_folded_<instance>.txt.gz`. The folded file has one line per unique
+stack of any thread with its sample count, `comm;tid-<tid>;root;...;leaf
+<count>` (kernel frames end in `_[k]`); `flamegraph.pl` makes a flame
+graph from it without the binaries. A folded file larger than 20 MiB is
+not uploaded, and the summary says so. The raw `perf.data` files are
+not uploaded: they are useless without the matching binaries and
+symbols.
 
 ## ThreadSanitizer rule
 
