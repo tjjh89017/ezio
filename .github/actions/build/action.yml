@@ -10,6 +10,10 @@ inputs:
     description: EZIO_SANITIZE_THREAD, ON or OFF
     required: false
     default: 'OFF'
+  cxx-flags:
+    description: Extra CMAKE_CXX_FLAGS, added to the flags of the build type
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -42,6 +46,8 @@ runs:
       env:
         BUILD_TYPE: ${{ inputs.build-type }}
         TSAN: ${{ inputs.tsan }}
+        CXX_FLAGS: ${{ inputs.cxx-flags }}
       run: |
-        cmake -S . -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DEZIO_SANITIZE_THREAD="$TSAN"
+        cmake -S . -B build -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DEZIO_SANITIZE_THREAD="$TSAN" \
+          -DCMAKE_CXX_FLAGS="$CXX_FLAGS"
         cmake --build build -j"$(nproc)"

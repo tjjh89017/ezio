@@ -105,6 +105,59 @@ jobs:
           summary-title: Loopback (optimized build, upload rate limit 40 MiB/s)
           artifact-name: loopback-logs-rate-limit
 
+  # CPU profile of a seeder and a leecher. It only informs, so it is not in
+  # the needs of e2e-required.
+  loopback-perf:
+    name: ${{ matrix.name }}
+    needs: build-required
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 8 GiB is about 55 to 90 s of transfer on the runner disk.
+          - name: Loopback (perf profile)
+            variant: perf
+            image_mib: 8192
+            tmpfs_mib: ''
+            delay: 5
+            freq: 999
+          # Test data in RAM: the runner disk no longer limits the transfer
+          # (3584 MiB took 7.7 s). 3 x 3072 MiB on tmpfs plus three ezio
+          # processes leave a margin in the 14 GiB MemAvailable; the short
+          # transfer gets its samples from a higher rate.
+          - name: Loopback (perf profile, RAM)
+            variant: perf-ram
+            image_mib: 3072
+            tmpfs_mib: '9728'
+            delay: 1
+            freq: 1999
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Release optimization; frame pointers for the perf call graphs.
+      - name: Build EZIO
+        uses: ./.github/actions/build
+        with:
+          cxx-flags: -g -fno-omit-frame-pointer
+      # perf records from profile-delay s after the start to the end of the
+      # transfer.
+      - name: Run loopback test
+        uses: ./.github/actions/loopback-test
+        with:
+          image-size-mib: ${{ matrix.image_mib }}
+          work-tmpfs-mib: ${{ matrix.tmpfs_mib }}
+          profile-delay: ${{ matrix.delay }}
+          profile-freq: ${{ matrix.freq }}
+          profile: '1'
+          timeout: '600'
+          summary-title: ${{ matrix.name }}
+          artifact-name: loopback-logs-${{ matrix.variant }}
+          retention-days: '3'
+
   # Single required check for the build matrix; it fails unless every build
   # entry succeeded, and every later job needs it.
   build-required:
@@ -122,7 +175,7 @@ jobs:
           [ "$BUILD" = success ]
 
   # Single required check for the end-to-end tests; it stays stable when the
-  # loopback matrix changes.
+  # loopback matrix changes. loopback-perf is informational and not listed.
   e2e-required:
     name: e2e-required
     needs: [loopback, loopback-rate-limit]

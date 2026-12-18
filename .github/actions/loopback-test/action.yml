@@ -10,6 +10,22 @@ inputs:
     description: 1 when build/ezio has ThreadSanitizer, else 0
     required: false
     default: '0'
+  profile:
+    description: 1 to record a perf CPU profile of the seeder and leecher0, else 0
+    required: false
+    default: '0'
+  work-tmpfs-mib:
+    description: Size in MiB of a tmpfs for the image and the targets; empty means the runner disk
+    required: false
+    default: ''
+  profile-delay:
+    description: Seconds after the leechers are added before perf records
+    required: false
+    default: '5'
+  profile-freq:
+    description: perf sample frequency in Hz
+    required: false
+    default: '999'
   upload-limit-mib:
     description: Seeder --upload-rate-limit in MiB/s; empty means no limit
     required: false
@@ -28,6 +44,10 @@ inputs:
   artifact-name:
     description: Name of the uploaded log artifact
     required: true
+  retention-days:
+    description: Days to keep the log artifact
+    required: false
+    default: '7'
 
 runs:
   using: composite
@@ -64,11 +84,70 @@ runs:
         free -g
         df -h "$RUNNER_TEMP"
 
+    # The perf binary must work with the running kernel; try the packages and
+    # binaries in turn and keep the first one that runs.
+    - name: Install perf
+      id: perf
+      if: inputs.profile == '1'
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        kver="$(uname -r)"
+        echo "kernel $kver"
+        sudo apt-get install -y --no-install-recommends libc6-dbg
+        # Newer Ubuntu ships perf as linux-perf; older ones as linux-tools-<kernel>.
+        sudo apt-get install -y --no-install-recommends linux-perf ||
+          sudo apt-get install -y --no-install-recommends "linux-tools-$kver" linux-tools-common ||
+          sudo apt-get install -y --no-install-recommends linux-tools-generic linux-tools-common
+        dpkg -L linux-perf 2> /dev/null | grep -E '/perf[^/]*$' || true
+        perf_bin=
+        for c in "$(command -v perf || true)" "/usr/lib/linux-tools/$kver/perf" \
+          /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/bin/perf_*; do
+          if [ -x "$c" ] && "$c" --version; then
+            perf_bin="$c"
+            break
+          fi
+        done
+        if [ -z "$perf_bin" ]; then
+          echo "::error::no working perf binary for kernel $kver"
+          exit 1
+        fi
+        echo "perf-bin=$perf_bin" >> "$GITHUB_OUTPUT"
+        # Unprivileged perf with kernel samples and kernel symbol names; more
+        # locked ring buffer memory for the per-thread buffers of "perf -p".
+        sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 \
+          kernel.perf_event_mlock_kb=65536
+
+    # Without them the libtorrent frames are hidden symbols with no name; the
+    # profile is still useful, so a failure here does not fail the job.
+    - name: Install libtorrent debug symbols
+      if: inputs.profile == '1'
+      continue-on-error: true
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        lib="$(ldconfig -p | awk '/libtorrent-rasterbar\.so\./ {print $NF; exit}')"
+        pkg="$(dpkg -S "$(realpath "$lib")" | cut -d: -f1)"
+        echo "libtorrent: $lib in package $pkg"
+        sudo apt-get install -y --no-install-recommends ubuntu-dbgsym-keyring
+        codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+        printf 'Types: deb\nURIs: http://ddebs.ubuntu.com/\nSuites: %s %s-updates\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-dbgsym-keyring.gpg\n' \
+          "$codename" "$codename" | sudo tee /etc/apt/sources.list.d/ddebs.sources
+        sudo apt-get -y update
+        sudo apt-get install -y --no-install-recommends "$pkg-dbgsym"
+
     - name: Run loopback test
       shell: bash
       env:
         IMAGE_SIZE_MIB: ${{ inputs.image-size-mib }}
         EZIO_TSAN: ${{ inputs.tsan }}
+        EZIO_PROFILE: ${{ inputs.profile }}
+        WORK_TMPFS_MIB: ${{ inputs.work-tmpfs-mib }}
+        PROFILE_DELAY: ${{ inputs.profile-delay }}
+        PROFILE_FREQ: ${{ inputs.profile-freq }}
+        PERF: ${{ steps.perf.outputs.perf-bin }}
         SEEDER_UPLOAD_LIMIT_MIB: ${{ inputs.upload-limit-mib }}
         TIMEOUT: ${{ inputs.timeout }}
         STATS_INTERVAL: '5'
@@ -89,6 +168,9 @@ runs:
         else
           echo "No summary: the test stopped before the transfer." >> "$GITHUB_STEP_SUMMARY"
         fi
+        if [ -f "$LOG_DIR/perf_summary.md" ]; then
+          cat "$LOG_DIR/perf_summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: Upload logs
       if: always()
@@ -96,5 +178,5 @@ runs:
       with:
         name: ${{ inputs.artifact-name }}
         path: ${{ steps.dirs.outputs.log-dir }}
-        retention-days: 7
+        retention-days: ${{ inputs.retention-days }}
         if-no-files-found: warn
