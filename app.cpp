@@ -92,6 +92,13 @@ lt::session_params app::make_session_params(const config &cfg)
 		p.get_int(lt::settings_pack::max_out_request_queue),
 		p.get_int(lt::settings_pack::max_allowed_in_request_queue));
 
+	// Probe only: 0 turns off whole-piece picking (prefer_contiguous_blocks).
+	if (char const *w = std::getenv("EZIO_PROBE_WHOLE_PIECES_THRESHOLD")) {
+		p.set_int(lt::settings_pack::whole_pieces_threshold, std::atoi(w));
+	}
+	spdlog::info("Whole pieces: whole_pieces_threshold={}",
+		p.get_int(lt::settings_pack::whole_pieces_threshold));
+
 	// unified_cache size from config (default 512MB)
 	// Note: cache_size is deprecated but still used by raw_disk_io
 	// cache_size unit: number of 16KiB blocks

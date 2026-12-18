@@ -94,6 +94,12 @@ def perf_metrics(path, net):
             m["add_blocks_self"] += n
         if "request_a_block(" in leaf:
             m["rab_self"] += n
+        # expand_piece runs only in whole-piece mode (prefer_contiguous_blocks).
+        if any("expand_piece" in fr for fr in frames):
+            m["expand_piece_incl"] += n
+        # Whole-piece mode picks many blocks per call, so pick_pieces runs rarely.
+        if any("piece_picker::pick_pieces(" in fr for fr in frames):
+            m["pick_pieces_incl"] += n
         if "memmove" in leaf and not leaf.endswith("_[k]"):
             m["memmove_all"] += n
             if len(frames) > 1 and "fill_send_buffer" in frames[-2]:
@@ -129,7 +135,9 @@ def run_metrics(d, image_mib):
                                   line)
                     if m:
                         r["%s_queue" % name] = "%s/%s" % m.groups()
-                        break
+                    m = re.search(r"whole_pieces_threshold=(-?\d+)", line)
+                    if m:
+                        r["%s_wpt" % name] = m.group(1)
         except OSError:
             pass
     tids = net_tids(os.path.join(d, "perf_summary.md"))
@@ -160,7 +168,8 @@ def run_metrics(d, image_mib):
                     if "%s_%s" % (role, k) in r:
                         r["%s_%s_per_gib" % (role, k[:-2])] = r["%s_%s" % (role, k)] / moved
         pm = perf_metrics(os.path.join(d, "perf_folded_%s.txt.gz" % role), net)
-        keys = (("net_samples", "picker_incl", "add_blocks_self", "rab_self") if role == "leecher0"
+        keys = (("net_samples", "picker_incl", "add_blocks_self", "rab_self",
+                 "expand_piece_incl", "pick_pieces_incl") if role == "leecher0"
                 else ("net_samples", "memmove_all", "memmove_fsb_direct", "memmove_fsb_any"))
         for k in keys:
             r["%s_perf_%s" % (role, k)] = pm[k]
@@ -192,6 +201,9 @@ METRICS = [
     ("leecher0_perf_picker_incl_pct", "leecher0 picker incl %", "%.1f"),
     ("leecher0_perf_add_blocks_self_pct", "leecher0 add_blocks_downloading self %", "%.1f"),
     ("leecher0_perf_rab_self_pct", "leecher0 request_a_block self %", "%.1f"),
+    ("leecher0_perf_add_blocks_self", "leecher0 add_blocks_downloading self samples", "%.0f"),
+    ("leecher0_perf_expand_piece_incl", "leecher0 expand_piece incl samples", "%.0f"),
+    ("leecher0_perf_pick_pieces_incl_pct", "leecher0 pick_pieces incl %", "%.1f"),
     ("seeder_perf_net_samples", "seeder net samples", "%.0f"),
     ("seeder_perf_memmove_fsb_direct", "seeder memmove <- fill_send_buffer samples", "%.0f"),
     ("seeder_perf_memmove_fsb_direct_pct", "seeder memmove <- fill_send_buffer %", "%.1f"),
@@ -227,10 +239,13 @@ def main():
     p("Variants:")
     for v in order:
         r = by[v][0]
-        p("- %s: piece %s MiB, queue override %s; runs %d; queue settings logged "
-          "(max_out/max_allowed_in) seeder %s, leecher0 %s, leecher1 %s"
-          % (v, r.get("piece_mib"), r.get("queue"), len(by[v]), r.get("seeder_queue", "-"),
-             r.get("leecher0_queue", "-"), r.get("leecher1_queue", "-")))
+        p("- %s: piece %s MiB, queue override %s, whole_pieces_threshold override %s; runs %d; "
+          "logged queue (max_out/max_allowed_in) seeder %s, leecher0 %s, leecher1 %s; logged "
+          "whole_pieces_threshold %s/%s/%s"
+          % (v, r.get("piece_mib"), r.get("queue"), r.get("wpt", "-"), len(by[v]),
+             r.get("seeder_queue", "-"), r.get("leecher0_queue", "-"),
+             r.get("leecher1_queue", "-"), r.get("seeder_wpt", "-"),
+             r.get("leecher0_wpt", "-"), r.get("leecher1_wpt", "-")))
     p()
     p("Mean [min..max] of the runs. diff: mean against %s. sep: yes if the min..max "
       "ranges of the two variants do not overlap." % BASELINE)

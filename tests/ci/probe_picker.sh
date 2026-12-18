@@ -19,8 +19,9 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_SIZE_MIB="${IMAGE_SIZE_MIB:-3072}"
 TMPFS_MIB="${TMPFS_MIB:-9728}"
 ROUNDS="${ROUNDS:-4}"
-# name:piece size MiB:request queue depth (0: no override)
-VARIANTS=(E:16:0 F:4:0 A:16:500 C:16:250 D:4:250)
+# name:piece size MiB:request queue depth:whole_pieces_threshold
+# (0 and "-": no override)
+VARIANTS=(E:16:0:- G:8:0:- F:4:0:- H:4:0:0 A:16:500:- J:8:500:-)
 PROC_MARGIN_MIB=3072
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
@@ -52,7 +53,7 @@ openssl enc -aes-256-ctr -nosalt -pass "pass:$(head -c 32 /dev/urandom | base64)
 	< /dev/zero 2> /dev/null | head -c "$((IMAGE_SIZE_MIB * 1024 * 1024))" > "$IMAGE"
 set -o pipefail
 SHA=$(sha256sum "$IMAGE" | awk '{print $1}')
-for mib in 16 4; do
+for mib in 16 8 4; do
 	ctl mktorrent "$IMAGE" "$BASE_DIR/image/p$mib.torrent" "$((mib * 1024 * 1024))" \
 		"http://127.0.0.1:6979/announce" | tee "$OUT_DIR/torrent_p$mib.txt"
 done
@@ -60,11 +61,12 @@ done
 failed=0
 for round in $(seq "$ROUNDS"); do
 	for v in "${VARIANTS[@]}"; do
-		IFS=: read -r name piece queue <<< "$v"
+		IFS=: read -r name piece queue wpt <<< "$v"
 		run="r${round}_$name"
-		log "run $run: piece ${piece} MiB, queue ${queue}"
+		log "run $run: piece ${piece} MiB, queue ${queue}, whole_pieces_threshold ${wpt}"
 		qenv=()
-		((queue == 0)) || qenv=("EZIO_PROBE_MAX_OUT_REQUEST_QUEUE=$queue")
+		((queue == 0)) || qenv+=("EZIO_PROBE_MAX_OUT_REQUEST_QUEUE=$queue")
+		[[ "$wpt" == - ]] || qenv+=("EZIO_PROBE_WHOLE_PIECES_THRESHOLD=$wpt")
 		annotate=0
 		[[ "$round$name" != 1E ]] || annotate=1
 		rm -rf "$SCRATCH_DIR/perf"
@@ -77,7 +79,7 @@ for round in $(seq "$ROUNDS"); do
 			failed=1
 		fi
 		mkdir -p "$OUT_DIR/$run"
-		echo "variant=$name piece_mib=$piece queue=$queue round=$round" > "$OUT_DIR/$run/variant.txt"
+		echo "variant=$name piece_mib=$piece queue=$queue wpt=$wpt round=$round" > "$OUT_DIR/$run/variant.txt"
 		# The targets and perf data of a run must not stay in memory.
 		rm -rf "$BASE_DIR/run" "$SCRATCH_DIR/perf"
 		df -m "$BASE_DIR" | tail -n 1
