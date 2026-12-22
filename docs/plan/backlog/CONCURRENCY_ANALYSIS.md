@@ -951,4 +951,4 @@ make
 
 **Document Version:** 1.0
 **Author:** Claude (Anthropic)
-**Related Docs:** CLAUDE.md, APP_LEVEL_CACHE.md, HDD_OPTIMIZATION.md
+**Related Docs:** AGENTS.md, APP_LEVEL_CACHE.md, HDD_OPTIMIZATION.md

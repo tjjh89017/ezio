@@ -28,7 +28,7 @@ higher per-syscall latency (synchronous DMA), the latter of which is what later
 motivates io_uring + high queue depth.
 
 **Why now is the right scope:** the current measured throughput (~600 MiB/s
-aggregate, see CLAUDE.md prefetch investigation) sits far below the test NVMe's
+aggregate, see AGENTS.md prefetch investigation) sits far below the test NVMe's
 ~3000 MB/s read / ~2400 MB/s write. The bottleneck is network + protocol +
 SHA1, NOT raw disk bandwidth. So this work is **not** expected to raise
 steady-state throughput on its own. Its value is:
@@ -322,7 +322,7 @@ refactor.
 4. **fsync discipline.** `fsync` on completion / shutdown — O_DIRECT bypasses
    the page cache but not the device write cache.
 
-5. **Benchmark** with `tests/distrib_test/`, 1 seeder + 3 leechers, 60.6 GiB
+5. **Benchmark** with 1 seeder + 3 leechers, 60.6 GiB
    partclone image, `blkdiscard` between runs (same protocol as the prefetch
    investigation). Compare against master:
    - leecher write completion time and throughput,
@@ -342,7 +342,7 @@ refactor.
   honest expected outcome is "same throughput, less RAM pressure, smoother."
   Frame success around footprint/jitter, not MB/s. If the benchmark shows no
   footprint benefit either, **reject** and keep buffered I/O (matching the
-  io_uring rejection discipline in CLAUDE.md).
+  io_uring rejection discipline in AGENTS.md).
 - **Unaligned data** — neutralized by the per-image `gcd % lbs` gate (sub-LBS
   images open buffered) rather than by a per-slice fallback, so the old
   two-fd-coherency / cross-piece-RMW-race concerns do not arise. Residual risk
@@ -379,6 +379,6 @@ profiling then shows the synchronous-DMA per-syscall latency is the new limiter:
   high-latency synchronous DMA — hence the gate. Requires the larger,
   growable slab pool (Section 5 sizing).
 
-See the io_uring rejection note in CLAUDE.md (2026-05-27): the original
+See the io_uring rejection note in AGENTS.md (2026-05-27): the original
 rejection was for the *buffered* path; this gated, O_DIRECT-first, per-thread-
 ring form is the specific configuration that escapes that rejection's reasoning.

@@ -2,7 +2,7 @@
 
 **Version:** 1.0
 **Date:** 2025-12-14
-**Related:** CLAUDE.md, CONCURRENCY_ANALYSIS.md, APP_LEVEL_CACHE.md
+**Related:** AGENTS.md, CONCURRENCY_ANALYSIS.md, APP_LEVEL_CACHE.md
 
 ---
 

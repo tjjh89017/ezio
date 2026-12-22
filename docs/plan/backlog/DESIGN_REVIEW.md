@@ -666,7 +666,7 @@ struct cache_stats {
    - Remove store_buffer usage
    - Implement settings_updated()
 
-3. **CLAUDE.md**
+3. **AGENTS.md**
    - ✅ Updated Phase 1.1 with unified cache design
    - ✅ Added memory separation explanation
    - ✅ Added ARC as backup plan

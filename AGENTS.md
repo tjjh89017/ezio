@@ -111,9 +111,7 @@ read prefetch should derive its chunk size from cache size or use a fixed
 value. **Answer: fixed `m_prefetch_blocks = 16`** (commit `e2324f8`).
 
 Method: distributed benchmark, 1 seeder + 3 leechers, 60.6 GiB partclone
-torrent on raw NVMe (SX8200 Pro), `blkdiscard` between runs. Scripts in
-`tests/distrib_test/` (working tree only); raw logs in
-`tmp/distrib_test_results/`.
+torrent on raw NVMe (SX8200 Pro), `blkdiscard` between runs.
 
 Findings:
 
@@ -222,8 +220,7 @@ Distributed profiling (1 seeder -> 3 leechers, per-thread `top -bH` + `pidstat
 84% of steady-state samples) while the 16 aio workers averaged ~9% each and the
 SX8200 `%util` sat at 13% (max 28%). Per-leecher 263 MiB/s; seeder aggregate
 upload ~790 MiB/s = the network thread's single-core cap. Full data + method in
-`docs/plan/backlog/NETWORK_THREAD_PROFILING.md` §1a; raw logs in
-`tmp/distrib_test_results/run_20260530_124042_prefetch/`.
+`docs/plan/backlog/NETWORK_THREAD_PROFILING.md` §1a.
 
 Why disk is NOT the wall (also settled 2026-05-30):
 - Isolated `fio` on the same SX8200 Pro: 256 KiB random QD1 = 1.64 GB/s,

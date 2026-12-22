@@ -15,7 +15,7 @@ to confirm and address it.
 ## 1. The bottleneck hypothesis
 
 Measured throughput is ~485-602 MiB/s aggregate (1 seeder + 3 leechers, 60.6 GiB
-partclone image; see CLAUDE.md prefetch investigation). Neither the disk nor the
+partclone image; see AGENTS.md prefetch investigation). Neither the disk nor the
 BT protocol explains a ceiling this low:
 
 | Candidate                | Approx ceiling                | Is it the 600 MiB/s wall? |
@@ -33,7 +33,7 @@ BT protocol explains a ceiling this low:
   = 16, far past that crossover, so hashing is not the limiter — the single
   network thread is.
 - **EZIO loads that thread MORE than stock libtorrent.** The disk_interface
-  contract (CLAUDE.md #6) requires every async_read/write/hash completion to be
+  contract (AGENTS.md #6) requires every async_read/write/hash completion to be
   `post()`-ed back to `ioc_` (the network thread). At 600 MiB/s with 16 KiB
   blocks that is ~38K completion handlers/s executing on the *same* thread that
   also does socket recv/send, message parsing, the piece picker, and
@@ -52,10 +52,8 @@ BT protocol explains a ceiling this low:
 
 Ran the Section-2 plan on the 4-node test cluster (172.30.0.123 seeder ->
 .124/.125/.126 leechers), `prefetch` binary, `--cache-size 512 --aio-threads
-16`, 60.6 GiB partclone image, `blkdiscard` on leechers between runs. Harness:
-`tests/distrib_test/` (added per-thread `top -bH` + `pidstat -t` monitors to
-`remote_runner.sh` start/stop phases). Raw logs:
-`tmp/distrib_test_results/run_20260530_124042_prefetch/`.
+16`, 60.6 GiB partclone image, `blkdiscard` on leechers between runs, with
+per-thread `top -bH` + `pidstat -t` monitors on every node.
 
 **Environment caveat:** all 4 nodes are QEMU VMs (`QEMU Virtual CPU version
 2.5+`, 8 vCPU, SHA-NI masked — CPUID leaf-7 = 0, software SHA1 ~705 MB/s single
@@ -82,7 +80,7 @@ disk idle) is structural and carries over.
 One thread sits on a full core ~the entire run (>=90% for 84% of steady-state
 samples) while every disk worker averages 9% and the disk device is 87% idle.
 Textbook single-thread serialization: all async completions funnel back through
-the one `ioc_` thread (disk_interface contract, CLAUDE.md #6) and saturate it.
+the one `ioc_` thread (disk_interface contract, AGENTS.md #6) and saturate it.
 
 ### Leecher side (control)
 
@@ -107,7 +105,7 @@ seeder**, not self-limited.
    NOT bound EZIO's seeder read.
 3. **Adding leechers will not raise a single seeder's egress.** ~790 MiB/s is
    the network thread's cap; more leechers just split it. This is the
-   quantitative basis for the reseed/topology model (CLAUDE.md, Issue #44):
+   quantitative basis for the reseed/topology model (AGENTS.md, Issue #44):
    finished leechers must reseed because one seeder's upload is single-core
    bound.
 
@@ -121,8 +119,8 @@ new `--port` option (PR #142, now on master), each targeting a raw-partition
 image **file in tmpfs** (no `-F` -> still the real `raw_disk_io` path; no loop
 device needed since `partition_storage` is plain `open()`+`pread/pwrite`). The
 only tracker is a stdlib loopback tracker (returns `127.0.0.1` peers keyed by
-announced port, excludes the requester). Harness: `tests/loopback_test/`; raw
-logs under `tmp/loopback_test_results/`.
+announced port, excludes the requester). Raw
+logs are under `tmp/loopback_test_results/`.
 
 **Environment:** one KVM VM, 16 vCPU on Intel Xeon E5-2640 v4 (Broadwell, masked
 as "QEMU Virtual CPU 2.5+"), 94 GiB RAM, **swap 0**, 32 GiB image (25.09 GiB
@@ -183,7 +181,7 @@ generation. Net: single-thread CPU is the lever, not memory bandwidth or disk.
 The single highest-value next step. Without it, every optimization below is a
 guess at the bottleneck's location.
 
-During a distributed run (`tests/distrib_test/`, 1 seeder + 3 leechers,
+During a distributed run (1 seeder + 3 leechers,
 `blkdiscard` between runs):
 
 1. **Is the network thread single-core bound?**
@@ -314,7 +312,7 @@ unlikely to be the wall — set as a safety net, not a fix.
 
 ### Tier 4 — topology (the only >5% lever, but an architecture change)
 For 1-seeder -> N-leecher LAN deployment, the star topology caps the seeder's
-uplink. The Chain Topology design (CLAUDE.md / Issue #44,
+uplink. The Chain Topology design (AGENTS.md / Issue #44,
 `docs/plan/backlog/CHAIN_TOPOLOGY_DESIGN.md`) lets bandwidth compound along a
 node chain — potentially a multiple, not a few percent. Out of scope here; noted
 as the real headroom if Section 2 shows the link (not CPU) saturated, or if we

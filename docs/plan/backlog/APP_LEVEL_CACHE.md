@@ -3,7 +3,7 @@
 **Version:** 2.0
 **Date:** 2025-12-14
 **Status:** Design document for Phase 1.1 implementation
-**Related:** CLAUDE.md, UNIFIED_CACHE_DESIGN.md
+**Related:** AGENTS.md, UNIFIED_CACHE_DESIGN.md
 
 ---
 
@@ -699,7 +699,7 @@ entries = 16384
 
 ## References
 
-- **CLAUDE.md**: Project overview and optimization roadmap
+- **AGENTS.md**: Project overview and optimization roadmap
 - **UNIFIED_CACHE_DESIGN.md**: Complete technical design with ARC details
 - **SESSION_MEMORY.md**: Analysis history and decision rationale
 - **CACHE_BRANCH_ANALYSIS.md**: Post-mortem of previous cache attempt

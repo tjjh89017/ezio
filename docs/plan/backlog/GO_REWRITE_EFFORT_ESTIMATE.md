@@ -205,7 +205,7 @@ deployment (§4b), not speed:
   C++ + libtorrent already is, because the limiter is engine algorithms
   (measured ~5x, §4a), not the thread model. This repeats the perf-backlog
   pattern where "obviously faster" ideas each came out < 5% (see
-  `NETWORK_THREAD_PROFILING.md` and CLAUDE.md "Performance Ceiling Analysis").
+  `NETWORK_THREAD_PROFILING.md` and AGENTS.md "Performance Ceiling Analysis").
 
 **Next action if revisited:** ship the static-linked C++ binary (step 1); only
 then, if maintainability still motivates a rewrite, run the gated spike (step 2)

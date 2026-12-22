@@ -95,5 +95,5 @@ directionally clear and theory-consistent, not statistically proven.
   deprecated API; no throughput regression.
 - Keep `seed_choking_algorithm = round_robin` (libtorrent default) -- do not set
   `fastest_upload`.
-- The `EZIO_SEED_CHOKER` env knob and `tests/distrib_test/config.algo.sh` were
-  benchmark-only and reverted/left in the working tree, not committed.
+- The `EZIO_SEED_CHOKER` env knob was benchmark-only and reverted, not
+  committed.

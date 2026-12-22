@@ -941,7 +941,7 @@ work: `SHA256(64 bytes)` per internal node, plus proof verification.
    the seeder's proof-serving load.
 
 Cross-reference: `NETWORK_THREAD_PROFILING.md` (net-thread bottleneck data) and
-CLAUDE.md Critical Architecture Fact #8 (always analyze seeder + leecher).
+AGENTS.md Critical Architecture Fact #8 (always analyze seeder + leecher).
 
 ---
 
@@ -959,7 +959,7 @@ CLAUDE.md Critical Architecture Fact #8 (always analyze seeder + leecher).
 
 ### Related Documents
 - `docs/SESSION_MEMORY.md`: EZIO development history
-- `docs/CLAUDE.md`: Architecture overview
+- `AGENTS.md`: Architecture overview
 - `README.md`: User-facing documentation
 
 ---

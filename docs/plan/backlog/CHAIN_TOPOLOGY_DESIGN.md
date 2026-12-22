@@ -1052,7 +1052,7 @@ Measure time from peer_disconnected_alert to new peer connection established.
 ## 12. References
 
 ### Related Documents
-- `CLAUDE.md` - EZIO architecture overview
+- `AGENTS.md` - EZIO architecture overview
 - `docs/SESSION_MEMORY.md` - Complete conversation history
 - GitHub Issue #44 - Chain topology feature request
 
